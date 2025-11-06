@@ -11,5 +11,6 @@ See https://toolbelt.readthedocs.io/ for documentation
 
 from .ssl import SSLAdapter
 from .source import SourceAddressAdapter
+from .timeout_adapter import TimeoutAdapter
 
-__all__ = ['SSLAdapter', 'SourceAddressAdapter']
+__all__ = ['SSLAdapter', 'SourceAddressAdapter', 'TimeoutAdapter']
