@@ -1,20 +1,97 @@
 """Tee function implementations."""
 import io
+import time
+import uuid
+from typing import Optional, Union, IO
+
+from .. import exceptions as exc
+from .. import exception_monitor
 
 _DEFAULT_CHUNKSIZE = 65536
 
 __all__ = ['tee', 'tee_to_file', 'tee_to_bytearray']
 
 
-def _tee(response, callback, chunksize, decode_content):
-    for chunk in response.raw.stream(amt=chunksize,
-                                     decode_content=decode_content):
-        callback(chunk)
-        yield chunk
+def _tee(response, callback, chunksize, decode_content, read_timeout=None):
+    stream = response.raw.stream(amt=chunksize, decode_content=decode_content)
+    request_id = str(uuid.uuid4())
+    
+    while True:
+        try:
+            if read_timeout is not None:
+                start_time = time.monotonic()
+                while True:
+                    try:
+                        chunk = next(stream)
+                        break
+                    except StopIteration:
+                        return
+                    except Exception:
+                        if time.monotonic() - start_time > read_timeout:
+                            error = exc.StreamTimeoutError(
+                                'Read timeout exceeded',
+                                component='downloadutils.tee',
+                                url=response.url,
+                                timeout=read_timeout,
+                                request_id=request_id
+                            )
+                            exception_monitor.record_exception(error)
+                            raise error
+                        raise
+            else:
+                try:
+                    chunk = next(stream)
+                except StopIteration:
+                    return
+            
+            if not chunk:
+                error = exc.StreamClosedError(
+                    'Empty chunk received from stream',
+                    component='downloadutils.tee',
+                    url=response.url,
+                    downloaded_size=0,
+                    request_id=request_id
+                )
+                exception_monitor.record_exception(error)
+                raise error
+            
+            try:
+                callback(chunk)
+            except IOError as e:
+                if 'No space left on device' in str(e):
+                    error = exc.DiskFullError(
+                        'Disk space is full',
+                        component='downloadutils.tee',
+                        downloaded_size=0,
+                        request_id=request_id
+                    ).with_traceback(e.__traceback__)
+                elif 'Permission denied' in str(e):
+                    error = exc.PermissionDeniedError(
+                        str(e),
+                        component='downloadutils.tee',
+                        request_id=request_id
+                    ).with_traceback(e.__traceback__)
+                else:
+                    error = exc.StreamingError(
+                        str(e),
+                        component='downloadutils.tee',
+                        url=response.url,
+                        request_id=request_id
+                    ).with_traceback(e.__traceback__)
+                exception_monitor.record_exception(error)
+                raise error
+            
+            yield chunk
+        except Exception as e:
+            try:
+                response.close()
+            except:
+                pass
+            raise
 
 
 def tee(response, fileobject, chunksize=_DEFAULT_CHUNKSIZE,
-        decode_content=None):
+        decode_content=None, read_timeout=None):
     """Stream the response both to the generator and a file.
 
     This will stream the response body while writing the bytes to
@@ -59,11 +136,11 @@ def tee(response, fileobject, chunksize=_DEFAULT_CHUNKSIZE,
                         ', it must be opened with the "b" flag if it is a file'
                         ' or inherit from io.BytesIO.')
 
-    return _tee(response, fileobject.write, chunksize, decode_content)
+    return _tee(response, fileobject.write, chunksize, decode_content, read_timeout=read_timeout)
 
 
 def tee_to_file(response, filename, chunksize=_DEFAULT_CHUNKSIZE,
-                decode_content=None):
+                decode_content=None, read_timeout=None):
     """Stream the response both to the generator and a file.
 
     This will open a file named ``filename`` and stream the response body
@@ -85,12 +162,12 @@ def tee_to_file(response, filename, chunksize=_DEFAULT_CHUNKSIZE,
         compressed content of the response.
     """
     with open(filename, 'wb') as fd:
-        for chunk in tee(response, fd, chunksize, decode_content):
+        for chunk in tee(response, fd, chunksize, decode_content, read_timeout=read_timeout):
             yield chunk
 
 
 def tee_to_bytearray(response, bytearr, chunksize=_DEFAULT_CHUNKSIZE,
-                     decode_content=None):
+                     decode_content=None, read_timeout=None):
     """Stream the response both to the generator and a bytearray.
 
     This will stream the response provided to the function, add them to the
@@ -120,4 +197,4 @@ def tee_to_bytearray(response, bytearr, chunksize=_DEFAULT_CHUNKSIZE,
     if not isinstance(bytearr, bytearray):
         raise TypeError('tee_to_bytearray() expects bytearr to be a '
                         'bytearray')
-    return _tee(response, bytearr.extend, chunksize, decode_content)
+    return _tee(response, bytearr.extend, chunksize, decode_content, read_timeout=read_timeout)

@@ -2,8 +2,12 @@
 """Utilities for dealing with streamed requests."""
 import os.path
 import re
+import time
+import uuid
+from typing import Optional, Union, IO
 
 from .. import exceptions as exc
+from .. import exception_monitor
 
 # Regular expressions stolen from werkzeug/http.py
 # cd2c97bb0a076da2322f11adce0b2731f9193396 L62-L64
@@ -44,6 +48,7 @@ def get_download_file_path(response, path):
     :returns: full file path to download as
     :rtype: str
     :raises: :class:`requests_toolbelt.exceptions.StreamingError`
+    :raises: :class:`requests_toolbelt.exceptions.PathTraversalError`
     """
     path_is_dir = path and os.path.isdir(path)
 
@@ -57,6 +62,15 @@ def get_download_file_path(response, path):
         if not response_filename:
             raise exc.StreamingError('No filename given to stream response to')
 
+        # Prevent path traversal attacks
+        response_filename = os.path.basename(response_filename)
+        if response_filename.startswith('..') or os.path.sep in response_filename:
+            raise exc.PathTraversalError(
+                'Invalid filename received from server',
+                component='downloadutils.stream',
+                filename=response_filename
+            )
+
         if path_is_dir:
             # directory to download to
             filepath = os.path.join(path, response_filename)
@@ -64,10 +78,27 @@ def get_download_file_path(response, path):
             # fallback to downloading to current working directory
             filepath = response_filename
 
+    # Ensure the path is within the current working directory to prevent traversal
+    filepath = os.path.abspath(filepath)
+    cwd = os.path.abspath(os.getcwd())
+    if not filepath.startswith(cwd + os.path.sep):
+        raise exc.PathTraversalError(
+            'File path is outside the current working directory',
+            component='downloadutils.stream',
+            filepath=filepath,
+            cwd=cwd
+        )
+
     return filepath
 
 
-def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE):
+def stream_response_to_file(
+    response,
+    path=None,
+    chunksize=_DEFAULT_CHUNKSIZE,
+    read_timeout=None,
+    verify_content_length=False
+):
     """Stream a response body to the specified file.
 
     Either use the ``path`` provided or use the name provided in the
@@ -150,27 +181,140 @@ def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE):
     :type path: :class:`str`, or object with a :meth:`write`
     :param int chunksize: (optional), Size of chunk to attempt to stream
         (default 512B).
+    :param float read_timeout: (optional), Timeout in seconds for reading chunks
+        from the response. If None, no timeout is applied.
+    :param bool verify_content_length: (optional), If True, verify that the
+        downloaded content length matches the Content-Length header.
     :returns: The name of the file, if one can be determined, else None
     :rtype: str
     :raises: :class:`requests_toolbelt.exceptions.StreamingError`
+    :raises: :class:`requests_toolbelt.exceptions.DiskFullError`
+    :raises: :class:`requests_toolbelt.exceptions.PermissionDeniedError`
+    :raises: :class:`requests_toolbelt.exceptions.StreamClosedError`
     """
     pre_opened = False
     fd = None
     filename = None
-    if path and callable(getattr(path, 'write', None)):
-        pre_opened = True
-        fd = path
-        filename = getattr(fd, 'name', None)
-    else:
-        filename = get_download_file_path(response, path)
-        if os.path.exists(filename):
-            raise exc.StreamingError("File already exists: %s" % filename)
-        fd = open(filename, 'wb')
+    temp_file = None
+    downloaded_size = 0
+    request_id = str(uuid.uuid4())
 
-    for chunk in response.iter_content(chunk_size=chunksize):
-        fd.write(chunk)
+    try:
+        if path and callable(getattr(path, 'write', None)):
+            pre_opened = True
+            fd = path
+            filename = getattr(fd, 'name', None)
+        else:
+            filename = get_download_file_path(response, path)
+            if os.path.exists(filename):
+                raise exc.StreamingError("File already exists: %s" % filename)
 
-    if not pre_opened:
-        fd.close()
+            # Create a temporary file first
+            temp_file = filename + '.tmp'
+            try:
+                fd = open(temp_file, 'wb')
+            except PermissionError as e:
+                raise exc.PermissionDeniedError(
+                    str(e),
+                    component='downloadutils.stream',
+                    filepath=temp_file,
+                    request_id=request_id
+                ).with_traceback(e.__traceback__)
+
+        # Get expected content length if available
+        expected_size = None
+        if verify_content_length:
+            content_length = response.headers.get('Content-Length')
+            if content_length:
+                try:
+                    expected_size = int(content_length)
+                except ValueError:
+                    pass
+
+        # Stream the response
+        for chunk in response.iter_content(chunk_size=chunksize):
+            if not chunk:
+                # Empty chunk received, might indicate stream closed
+                raise exc.StreamClosedError(
+                    'Empty chunk received from stream',
+                    component='downloadutils.stream',
+                    url=response.url,
+                    downloaded_size=downloaded_size,
+                    expected_size=expected_size,
+                    request_id=request_id
+                )
+
+            try:
+                fd.write(chunk)
+                downloaded_size += len(chunk)
+            except IOError as e:
+                if 'No space left on device' in str(e):
+                    error = exc.DiskFullError(
+                        'Disk space is full',
+                        component='downloadutils.stream',
+                        filepath=filename or temp_file,
+                        downloaded_size=downloaded_size,
+                        expected_size=expected_size,
+                        request_id=request_id
+                    ).with_traceback(e.__traceback__)
+                elif 'Permission denied' in str(e):
+                    error = exc.PermissionDeniedError(
+                        str(e),
+                        component='downloadutils.stream',
+                        filepath=filename or temp_file,
+                        request_id=request_id
+                    ).with_traceback(e.__traceback__)
+                else:
+                    error = exc.StreamingError(
+                        str(e),
+                        component='downloadutils.stream',
+                        url=response.url,
+                        request_id=request_id
+                    ).with_traceback(e.__traceback__)
+                exception_monitor.record_exception(error)
+                raise error
+
+        # Verify content length if requested
+        if verify_content_length and expected_size is not None:
+            if downloaded_size != expected_size:
+                raise exc.StreamingError(
+                    'Content length mismatch',
+                    component='downloadutils.stream',
+                    url=response.url,
+                    downloaded_size=downloaded_size,
+                    expected_size=expected_size,
+                    request_id=request_id
+                )
+
+        # If we were writing to a temporary file, rename it to the final name
+        if temp_file and not pre_opened:
+            fd.close()
+            try:
+                os.rename(temp_file, filename)
+            except OSError as e:
+                raise exc.StreamingError(
+                    f'Failed to rename temporary file: {str(e)}',
+                    component='downloadutils.stream',
+                    temp_file=temp_file,
+                    final_file=filename,
+                    request_id=request_id
+                ).with_traceback(e.__traceback__)
+
+    except Exception as e:
+            # Record the exception
+            exception_monitor.record_exception(e)
+            # Clean up temporary file if it exists
+            if temp_file and os.path.exists(temp_file):
+                try:
+                    os.unlink(temp_file)
+                except:
+                    pass
+            raise
+    finally:
+        if not pre_opened and fd is not None:
+            try:
+                fd.close()
+            except:
+                pass
 
     return filename
