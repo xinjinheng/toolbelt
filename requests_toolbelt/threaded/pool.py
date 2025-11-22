@@ -1,9 +1,14 @@
-"""Module implementing the Pool for :mod:``requests_toolbelt.threaded``."""
+"""Module implementing the Pool for :mod:```requests_toolbelt.threaded``."""
 import multiprocessing
 import requests
+import time
+import uuid
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from . import thread
+from .. import exception_monitor
 from .._compat import queue
+from .. import exceptions as exc
 
 
 class Pool(object):
@@ -25,7 +30,7 @@ class Pool(object):
     """
 
     def __init__(self, job_queue, initializer=None, auth_generator=None,
-                 num_processes=None, session=requests.Session):
+                 num_processes=None, session=requests.Session, retry_strategy=None):
         if num_processes is None:
             num_processes = multiprocessing.cpu_count() or 1
 
@@ -39,9 +44,10 @@ class Pool(object):
         self._initializer = initializer or _identity
         self._auth = auth_generator or _identity
         self._session = session
+        self._retry_strategy = retry_strategy or {}
         self._pool = [
             thread.SessionThread(self._new_session(), self._job_queue,
-                                 self._response_queue, self._exc_queue)
+                                 self._response_queue, self._exc_queue, self._retry_strategy)
             for _ in range(self._processes)
         ]
 
@@ -116,6 +122,7 @@ class Pool(object):
         except queue.Empty:
             return None
         else:
+            exception_monitor.record_exception(exc)
             return ThreadException(request, exc)
 
     def get_response(self):
@@ -140,6 +147,10 @@ class Pool(object):
             if resp is None:
                 break
             yield resp
+
+    def __del__(self):
+        """Ensure threads are joined when pool is garbage collected."""
+        self.join_all()
 
     def join_all(self):
         """Join all the threads to the master thread."""
@@ -172,6 +183,7 @@ class ThreadResponse(ThreadProxy):
         json = thread_response.json()
 
     """
+    __slots__ = ['request_kwargs', 'response']
     proxied_attr = 'response'
     attrs = frozenset(['request_kwargs', 'response'])
 
@@ -194,6 +206,7 @@ class ThreadException(ThreadProxy):
         msg = thread_exc.message
 
     """
+    __slots__ = ['request_kwargs', 'exception']
     proxied_attr = 'exception'
     attrs = frozenset(['request_kwargs', 'exception'])
 
