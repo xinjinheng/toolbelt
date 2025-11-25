@@ -2,6 +2,8 @@
 """Utilities for dealing with streamed requests."""
 import os.path
 import re
+import os
+import errno
 
 from .. import exceptions as exc
 
@@ -67,8 +69,9 @@ def get_download_file_path(response, path):
     return filepath
 
 
-def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE):
-    """Stream a response body to the specified file.
+def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE, 
+                           read_timeout=None, strict_size_check=False):
+    """Stream a response body to the specified file with enhanced error handling.
 
     Either use the ``path`` provided or use the name provided in the
     ``Content-Disposition`` header.
@@ -150,27 +153,104 @@ def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE):
     :type path: :class:`str`, or object with a :meth:`write`
     :param int chunksize: (optional), Size of chunk to attempt to stream
         (default 512B).
+    :param float read_timeout: (optional), Timeout in seconds for reading a chunk
+        from the response. If None, no timeout is applied.
+    :param bool strict_size_check: (optional), If True, verify that the downloaded
+        file size matches the Content-Length header. Raises StreamingError if not.
     :returns: The name of the file, if one can be determined, else None
     :rtype: str
     :raises: :class:`requests_toolbelt.exceptions.StreamingError`
+    :raises: :class:`requests_toolbelt.exceptions.DiskFullError`
+    :raises: :class:`requests_toolbelt.exceptions.PermissionDeniedError`
     """
     pre_opened = False
     fd = None
     filename = None
-    if path and callable(getattr(path, 'write', None)):
-        pre_opened = True
-        fd = path
-        filename = getattr(fd, 'name', None)
-    else:
-        filename = get_download_file_path(response, path)
-        if os.path.exists(filename):
-            raise exc.StreamingError("File already exists: %s" % filename)
-        fd = open(filename, 'wb')
+    downloaded_size = 0
+    temp_filename = None
+    
+    try:
+        if path and callable(getattr(path, 'write', None)):
+            pre_opened = True
+            fd = path
+            filename = getattr(fd, 'name', None)
+        else:
+            filename = get_download_file_path(response, path)
+            if os.path.exists(filename):
+                raise exc.StreamingError("File already exists: %s" % filename)
+            
+            # 创建临时文件
+            temp_filename = filename + '.part'
+            try:
+                fd = open(temp_filename, 'wb')
+            except IOError as e:
+                if e.errno == errno.EACCES:
+                    raise exc.PermissionDeniedError(
+                        "Permission denied to write to file: %s" % temp_filename,
+                        component='downloadutils.stream'
+                    ) from e
+                elif e.errno == errno.ENOSPC:
+                    raise exc.DiskFullError(
+                        "Disk space is full, cannot write to file: %s" % temp_filename,
+                        component='downloadutils.stream'
+                    ) from e
+                else:
+                    raise exc.StreamingError(
+                        "Failed to open file for writing: %s. Error: %s" % (temp_filename, str(e)),
+                        component='downloadutils.stream'
+                    ) from e
 
-    for chunk in response.iter_content(chunk_size=chunksize):
-        fd.write(chunk)
+        # 设置读取超时
+        if read_timeout is not None:
+            response.raw._fp.fp._sock.settimeout(read_timeout)
+        
+        # 流式写入文件
+        for chunk in response.iter_content(chunk_size=chunksize):
+            if not chunk:
+                # 空字节流处理，防止无限循环
+                break
+            try:
+                fd.write(chunk)
+                downloaded_size += len(chunk)
+            except IOError as e:
+                if e.errno == errno.EACCES:
+                    raise exc.PermissionDeniedError(
+                        "Permission denied when writing to file: %s" % temp_filename,
+                        component='downloadutils.stream'
+                    ) from e
+                elif e.errno == errno.ENOSPC:
+                    raise exc.DiskFullError(
+                        "Disk space is full during download: %s" % temp_filename,
+                        component='downloadutils.stream'
+                    ) from e
+                else:
+                    raise exc.StreamingError(
+                        "Failed to write to file: %s. Error: %s" % (temp_filename, str(e)),
+                        component='downloadutils.stream'
+                    ) from e
 
-    if not pre_opened:
-        fd.close()
+        # 严格大小检查
+        if strict_size_check and 'Content-Length' in response.headers:
+            expected_size = int(response.headers['Content-Length'])
+            if downloaded_size != expected_size:
+                raise exc.StreamingError(
+                    "Downloaded file size mismatch. Expected: %d, Got: %d" % (expected_size, downloaded_size),
+                    component='downloadutils.stream'
+                )
 
-    return filename
+        # 关闭文件
+        if not pre_opened:
+            fd.close()
+            # 重命名临时文件为最终文件名
+            os.rename(temp_filename, filename)
+
+        return filename
+        
+    except Exception:
+        # 下载中断时清理临时文件
+        if not pre_opened and temp_filename and os.path.exists(temp_filename):
+            try:
+                os.unlink(temp_filename)
+            except:
+                pass
+        raise

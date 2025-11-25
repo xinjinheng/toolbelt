@@ -11,6 +11,15 @@ See https://toolbelt.readthedocs.io/ for documentation
 
 from .adapters import SSLAdapter, SourceAddressAdapter
 from .auth.guess import GuessAuth
+from .downloadutils import stream, tee
+from .exceptions import (
+    ToolbeltException, NetworkException, ResourceException, ValidationException,
+    ConnectionTimeout, DNSFailure, SSLCertificateError, SSLHostMismatchError,
+    MaxRetriesExceeded, ConnectionClosedError, StreamClosedError, InvalidSourceAddress,
+    PermissionDeniedError, DiskFullError, FileNotFoundError, InvalidParameterError,
+    InvalidResponseError, StreamingError, VersionMismatchError
+    )
+from .monitoring import ExceptionMonitor, monitor, record_exceptions
 from .multipart import (
     MultipartEncoder, MultipartEncoderMonitor, MultipartDecoder,
     ImproperBodyPartContentException, NonMultipartContentTypeException
@@ -29,6 +38,12 @@ __all__ = [
     'GuessAuth', 'MultipartEncoder', 'MultipartEncoderMonitor',
     'MultipartDecoder', 'SSLAdapter', 'SourceAddressAdapter',
     'StreamingIterator', 'user_agent', 'ImproperBodyPartContentException',
-    'NonMultipartContentTypeException', '__title__', '__authors__',
-    '__license__', '__copyright__', '__version__', '__version_info__',
+    'NonMultipartContentTypeException', 'stream', 'tee',
+    'ToolbeltException', 'NetworkException', 'ResourceException', 'ValidationException',
+    'ConnectionTimeout', 'DNSFailure', 'SSLCertificateError', 'SSLHostMismatchError',
+    'MaxRetriesExceeded', 'ConnectionClosedError', 'StreamClosedError', 'InvalidSourceAddress',
+    'PermissionDeniedError', 'DiskFullError', 'FileNotFoundError', 'InvalidParameterError',
+    'InvalidResponseError', 'StreamingError', 'VersionMismatchError',
+    'ExceptionMonitor', 'monitor', 'record_exceptions',
+    '__title__', '__authors__', '__license__', '__copyright__', '__version__', '__version_info__',
 ]
