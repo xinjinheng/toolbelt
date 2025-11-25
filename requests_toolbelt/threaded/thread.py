@@ -8,7 +8,7 @@ from .._compat import queue
 
 
 class SessionThread(object):
-    def __init__(self, initialized_session, job_queue, response_queue,
+    def __init__(self, initialized_session, job_queue, response_queue, 
                  exception_queue):
         self._session = initialized_session
         self._jobs = job_queue
@@ -22,10 +22,15 @@ class SessionThread(object):
             name=uuid.uuid4(),
         )
         self._worker.daemon = True
-        self._worker._state = 0
         self._worker.start()
 
     def _handle_request(self, kwargs):
+        # 空指针防护：确保kwargs中关键参数不为None
+        kwargs.setdefault('headers', {})
+        kwargs.setdefault('params', {})
+        kwargs.setdefault('data', None)
+        kwargs.setdefault('json', None)
+        
         try:
             response = self._session.request(**kwargs)
         except exc.RequestException as e:
@@ -41,8 +46,16 @@ class SessionThread(object):
                 kwargs = self._jobs.get_nowait()
             except queue.Empty:
                 break
+            except Exception as e:
+                # 捕获其他可能的异常，避免线程意外退出
+                self._exceptions.put(({}, e))
+                break
 
-            self._handle_request(kwargs)
+            try:
+                self._handle_request(kwargs)
+            except Exception as e:
+                # 确保即使_handle_request抛出异常，也能继续处理下一个任务
+                self._exceptions.put((kwargs, e))
 
     def is_alive(self):
         """Proxy to the thread's ``is_alive`` method."""

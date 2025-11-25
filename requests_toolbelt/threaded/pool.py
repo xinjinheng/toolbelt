@@ -146,6 +146,13 @@ class Pool(object):
         for session_thread in self._pool:
             session_thread.join()
 
+    def __del__(self):
+        """Ensure thread pool is properly joined when garbage collected."""
+        try:
+            self.join_all()
+        except:
+            pass
+
 
 class ThreadProxy(object):
     proxied_attr = None
@@ -172,6 +179,7 @@ class ThreadResponse(ThreadProxy):
         json = thread_response.json()
 
     """
+    __slots__ = ['request_kwargs', 'response']
     proxied_attr = 'response'
     attrs = frozenset(['request_kwargs', 'response'])
 
@@ -194,6 +202,7 @@ class ThreadException(ThreadProxy):
         msg = thread_exc.message
 
     """
+    __slots__ = ['request_kwargs', 'exception']
     proxied_attr = 'exception'
     attrs = frozenset(['request_kwargs', 'exception'])
 
@@ -206,6 +215,9 @@ class ThreadException(ThreadProxy):
 
 def _identity(session_obj):
     return session_obj
+
+
+
 
 
 __all__ = ['ThreadException', 'ThreadResponse', 'Pool']
