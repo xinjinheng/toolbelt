@@ -5,10 +5,13 @@ import uuid
 import requests.exceptions as exc
 
 from .._compat import queue
+from ..exception_monitor import monitor
 
 
 class SessionThread(object):
-    def __init__(self, initialized_session, job_queue, response_queue,
+    __slots__ = ['_session', '_jobs', '_worker', '_responses', '_exceptions']
+
+    def __init__(self, initialized_session, job_queue, response_queue, 
                  exception_queue):
         self._session = initialized_session
         self._jobs = job_queue
@@ -29,6 +32,8 @@ class SessionThread(object):
         try:
             response = self._session.request(**kwargs)
         except exc.RequestException as e:
+            # Notify monitor of the exception
+            monitor.notify(e)
             self._exceptions.put((kwargs, e))
         else:
             self._responses.put((kwargs, response))
@@ -42,7 +47,13 @@ class SessionThread(object):
             except queue.Empty:
                 break
 
-            self._handle_request(kwargs)
+            try:
+                self._handle_request(kwargs)
+            except Exception as e:
+                # Catch any unexpected exceptions to ensure the thread doesn't crash
+                monitor.notify(e)
+                self._exceptions.put((kwargs, e))
+                self._jobs.task_done()
 
     def is_alive(self):
         """Proxy to the thread's ``is_alive`` method."""

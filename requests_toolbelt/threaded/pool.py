@@ -7,6 +7,8 @@ from .._compat import queue
 
 
 class Pool(object):
+    __slots__ = ['_job_queue', '_response_queue', '_exc_queue', '_processes',
+                 '_initializer', '_auth', '_session', '_pool']
     """Pool that manages the threads containing sessions.
 
     :param job_queue:
@@ -146,6 +148,14 @@ class Pool(object):
         for session_thread in self._pool:
             session_thread.join()
 
+    def __del__(self):
+        """Ensure thread pool is properly cleaned up when garbage collected."""
+        try:
+            self.join_all()
+        except:
+            # Ignore any exceptions during cleanup
+            pass
+
 
 class ThreadProxy(object):
     proxied_attr = None
@@ -172,6 +182,7 @@ class ThreadResponse(ThreadProxy):
         json = thread_response.json()
 
     """
+    __slots__ = ['request_kwargs', 'response']
     proxied_attr = 'response'
     attrs = frozenset(['request_kwargs', 'response'])
 
@@ -194,6 +205,7 @@ class ThreadException(ThreadProxy):
         msg = thread_exc.message
 
     """
+    __slots__ = ['request_kwargs', 'exception']
     proxied_attr = 'exception'
     attrs = frozenset(['request_kwargs', 'exception'])
 
