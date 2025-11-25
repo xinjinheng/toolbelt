@@ -17,6 +17,14 @@ from .multipart import (
     )
 from .streaming_iterator import StreamingIterator
 from .utils.user_agent import user_agent
+from .exception_monitor import ExceptionMonitor, monitor
+from .exceptions import (
+    ToolbeltException, NetworkException, ResourceException, ValidationException,
+    ConnectionTimeout, DNSFailure, ConnectionError, SSLCertificateError,
+    SSLHostMismatchError, MaxRetriesExceeded, StreamClosedError, DiskFullError,
+    PermissionDeniedError, QuotaExceededError, InvalidSourceAddress,
+    InvalidParameter, StreamingError, VersionMismatchError, RequestsVersionTooOld
+    )
 
 __title__ = 'requests-toolbelt'
 __authors__ = 'Ian Cordasco, Cory Benfield'
@@ -29,6 +37,13 @@ __all__ = [
     'GuessAuth', 'MultipartEncoder', 'MultipartEncoderMonitor',
     'MultipartDecoder', 'SSLAdapter', 'SourceAddressAdapter',
     'StreamingIterator', 'user_agent', 'ImproperBodyPartContentException',
-    'NonMultipartContentTypeException', '__title__', '__authors__',
-    '__license__', '__copyright__', '__version__', '__version_info__',
+    'NonMultipartContentTypeException', 'ExceptionMonitor', 'monitor',
+    'ToolbeltException', 'NetworkException', 'ResourceException',
+    'ValidationException', 'ConnectionTimeout', 'DNSFailure', 'ConnectionError',
+    'SSLCertificateError', 'SSLHostMismatchError', 'MaxRetriesExceeded',
+    'StreamClosedError', 'DiskFullError', 'PermissionDeniedError',
+    'QuotaExceededError', 'InvalidSourceAddress', 'InvalidParameter',
+    'StreamingError', 'VersionMismatchError', 'RequestsVersionTooOld',
+    '__title__', '__authors__', '__license__', '__copyright__', '__version__',
+    '__version_info__',
 ]

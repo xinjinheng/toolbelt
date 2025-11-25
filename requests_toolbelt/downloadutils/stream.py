@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """Utilities for dealing with streamed requests."""
+import os
 import os.path
 import re
+import errno
 
 from .. import exceptions as exc
+from ..exception_monitor import monitor
 
 # Regular expressions stolen from werkzeug/http.py
 # cd2c97bb0a076da2322f11adce0b2731f9193396 L62-L64
@@ -67,7 +70,8 @@ def get_download_file_path(response, path):
     return filepath
 
 
-def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE):
+def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE, 
+                           read_timeout=None, strict_size_check=False):
     """Stream a response body to the specified file.
 
     Either use the ``path`` provided or use the name provided in the
@@ -150,27 +154,160 @@ def stream_response_to_file(response, path=None, chunksize=_DEFAULT_CHUNKSIZE):
     :type path: :class:`str`, or object with a :meth:`write`
     :param int chunksize: (optional), Size of chunk to attempt to stream
         (default 512B).
+    :param int read_timeout: (optional), Timeout in seconds for reading a chunk
+        from the response. If None, no timeout is set.
+    :param bool strict_size_check: (optional), If True, verify that the downloaded
+        file size matches the Content-Length header. Raises StreamingError if not.
     :returns: The name of the file, if one can be determined, else None
     :rtype: str
     :raises: :class:`requests_toolbelt.exceptions.StreamingError`
+    :raises: :class:`requests_toolbelt.exceptions.DiskFullError`
+    :raises: :class:`requests_toolbelt.exceptions.PermissionDeniedError`
     """
     pre_opened = False
     fd = None
     filename = None
-    if path and callable(getattr(path, 'write', None)):
-        pre_opened = True
-        fd = path
-        filename = getattr(fd, 'name', None)
-    else:
-        filename = get_download_file_path(response, path)
-        if os.path.exists(filename):
-            raise exc.StreamingError("File already exists: %s" % filename)
-        fd = open(filename, 'wb')
+    downloaded_size = 0
+    temp_file = None
 
-    for chunk in response.iter_content(chunk_size=chunksize):
-        fd.write(chunk)
+    try:
+        if path and callable(getattr(path, 'write', None)):
+            pre_opened = True
+            fd = path
+            filename = getattr(fd, 'name', None)
+        else:
+            filename = get_download_file_path(response, path)
+            if os.path.exists(filename):
+                file_exist_error = exc.StreamingError("File already exists: %s" % filename)
+                monitor.notify(file_exist_error)
+                raise file_exist_error
+            
+            # Create a temporary file first
+            temp_file = filename + '.tmp'
+            try:
+                fd = open(temp_file, 'wb')
+            except IOError as e:
+                if e.errno == errno.EACCES:
+                    perm_error = exc.PermissionDeniedError(
+                        "Permission denied when opening file: %s" % temp_file,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(perm_error)
+                    raise perm_error from e
+                elif e.errno == errno.ENOSPC:
+                    disk_full_error = exc.DiskFullError(
+                        "Insufficient disk space when opening file: %s" % temp_file,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(disk_full_error)
+                    raise disk_full_error from e
+                else:
+                    stream_error = exc.StreamingError(
+                        "Error opening file: %s" % e,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(stream_error)
+                    raise stream_error from e
 
-    if not pre_opened:
-        fd.close()
+        # Set read timeout if specified
+        if read_timeout is not None:
+            response.raw._fp.fp._sock.settimeout(read_timeout)
 
-    return filename
+        # Stream the content
+        for chunk in response.iter_content(chunk_size=chunksize):
+            if not chunk:
+                # Empty chunk received, might indicate connection closed
+                break
+            
+            try:
+                fd.write(chunk)
+            except IOError as e:
+                if e.errno == errno.EACCES:
+                    perm_error = exc.PermissionDeniedError(
+                        "Permission denied when writing to file: %s" % filename,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(perm_error)
+                    raise perm_error from e
+                elif e.errno == errno.ENOSPC:
+                    disk_full_error = exc.DiskFullError(
+                        "Insufficient disk space when writing to file: %s" % filename,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(disk_full_error)
+                    raise disk_full_error from e
+                else:
+                    stream_error = exc.StreamingError(
+                        "Error writing to file: %s" % e,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(stream_error)
+                    raise stream_error from e
+            
+            downloaded_size += len(chunk)
+
+        # Check file size if strict check is enabled
+        if strict_size_check and 'Content-Length' in response.headers:
+            expected_size = int(response.headers['Content-Length'])
+            if downloaded_size != expected_size:
+                size_error = exc.StreamingError(
+                    "Downloaded file size mismatch: expected %d, got %d" % 
+                    (expected_size, downloaded_size),
+                    component=self.__class__.__module__
+                )
+                monitor.notify(size_error)
+                raise size_error
+
+        # Close the file if we opened it
+        if not pre_opened:
+            fd.close()
+            fd = None
+            
+            # Rename temporary file to final name
+            try:
+                os.rename(temp_file, filename)
+            except IOError as e:
+                if e.errno == errno.EACCES:
+                    perm_error = exc.PermissionDeniedError(
+                        "Permission denied when renaming file: %s" % temp_file,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(perm_error)
+                    raise perm_error from e
+                elif e.errno == errno.ENOSPC:
+                    disk_full_error = exc.DiskFullError(
+                        "Insufficient disk space when renaming file: %s" % temp_file,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(disk_full_error)
+                    raise disk_full_error from e
+                else:
+                    stream_error = exc.StreamingError(
+                        "Error renaming file: %s" % e,
+                        component=self.__class__.__module__
+                    )
+                    monitor.notify(stream_error)
+                    raise stream_error from e
+            
+            temp_file = None
+
+        return filename
+    
+    except Exception:
+        # Clean up temporary file if it exists
+        if temp_file and os.path.exists(temp_file):
+            try:
+                os.unlink(temp_file)
+            except:
+                # Ignore errors during cleanup
+                pass
+        
+        # Close the file if it's open and we opened it
+        if not pre_opened and fd is not None:
+            try:
+                fd.close()
+            except:
+                # Ignore errors during cleanup
+                pass
+        
+        raise
